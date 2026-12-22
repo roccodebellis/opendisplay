@@ -145,6 +145,12 @@ reliability, use a known-good data/sync cable, unlock the device, accept the
 **Trust This Computer** prompt if it appears, and avoid unreliable hubs or
 adapters.
 
+**What happens on the iPhone or iPad when I lock the Mac?** Its screen goes
+black at once, and comes back when you unlock the Mac. iOS does not let an app
+lock the device, so the device locks itself after the time set in Settings →
+Display & Brightness → **Auto-Lock**. With Auto-Lock on *Never* it stays black
+but lit. If the device has locked in the meantime, unlock it to continue.
+
 **Does it support iPad?** The receiver app is universal (iPhone + iPad);
 iPad is the same codebase. iPad-specific polish (Pencil, pressure) is on the
 roadmap.
