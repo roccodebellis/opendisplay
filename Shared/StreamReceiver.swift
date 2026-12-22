@@ -77,6 +77,13 @@ final class StreamReceiver: ObservableObject {
     /// Mac protocol version from the most recent `welcome` message.
     @Published private(set) var macProtocolVersion = WireProtocol.assumedWhenAbsent
 
+    /// The sender said `sleeping` (PROTOCOL.md 6.2): its screen is locked or
+    /// off, so show nothing and let this device sleep. Ends with the next
+    /// video frame. Kept when the connection drops, because a locked Mac
+    /// usually goes to sleep soon after; see `forgetSleepingSender`.
+    @Published private(set) var senderAsleep = false
+    private var senderAsleepOnQueue = false   // the receiver queue's own copy
+
     /// True when the connected Mac understands pencil/proximity wire messages.
     var macSupportsPencilWire: Bool { macProtocolVersion >= WireProtocol.pencilWireVersion }
 
@@ -400,6 +407,25 @@ final class StreamReceiver: ObservableObject {
         }
     }
 
+    /// The user is looking at this device while no sender is connected: show
+    /// the waiting screen instead of the black a sleeping sender left.
+    func forgetSleepingSender() {
+        queue.async {
+            guard self.connection?.state != .ready else { return }
+            self.setSenderAsleep(false)
+        }
+    }
+
+    /// On `queue`.
+    private func setSenderAsleep(_ asleep: Bool) {
+        guard asleep != senderAsleepOnQueue else { return }
+        senderAsleepOnQueue = asleep
+        Log.info(asleep ? "sender is locked or asleep — going dark" : "sender is back")
+        // Nothing of its desktop may stay behind.
+        if asleep { displayLayer.flushAndRemoveImage() }
+        DispatchQueue.main.async { self.senderAsleep = asleep }
+    }
+
     // Set while the app lingers in the background with the session alive
     // (brief app switch): decoding is pointless and hardware decode sessions
     // fail off-screen, so frames are dropped before the sample stage.
@@ -701,6 +727,7 @@ final class StreamReceiver: ObservableObject {
         cursorConnection?.cancel()
         cursorConnection = nil
         resetStreamState()
+        setSenderAsleep(false)   // a sender that still sleeps says so again
         lastCursorSeq = 0   // the sender restarts its cursor sequence per session
         cursorPortAnnounced = false
         // Hide the previous sender's cursor: replayed into a fresh video view
@@ -872,6 +899,8 @@ final class StreamReceiver: ObservableObject {
             let height = obj["height"] as? Int ?? 0
             let fps = obj["framesPerSecond"] as? Int ?? 0
             Log.info("stream configuration: \(codec.uppercased()) \(width)x\(height) @\(fps)fps")
+        case WireMessage.sleeping:
+            setSenderAsleep(true)
         case WireMessage.power:
             let action = (obj["action"] as? String).flatMap(PowerAction.init(rawValue:))
             guard let action, powerActions.contains(action),
@@ -1156,6 +1185,7 @@ final class StreamReceiver: ObservableObject {
             handleVideoChannelJSON(data)
             return
         }
+        setSenderAsleep(false)   // video: the sender's user is back
 
         // Split on 4-byte start codes (our sender only emits 00 00 00 01).
         // Bytes before the FIRST start code are the telemetry prefix
