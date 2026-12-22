@@ -55,6 +55,13 @@ struct ReceiverScreen: View {
         model.receiver.connected && model.receiver.videoSize != .zero
     }
 
+    // The screen stays on only while it is a live display. Once the Mac locks
+    // or disconnects, the device's own Auto-Lock takes over: iOS gives apps
+    // no way to lock the device themselves.
+    private var keepsScreenOn: Bool {
+        model.receiver.connected && !model.receiver.senderAsleep
+    }
+
     // Below the force floor → present the blocking gate (issue #135). The
     // fullScreenCover binding's setter is a no-op so the user can't dismiss it.
     private var requiredUpdate: VersionGate.Update? {
@@ -92,6 +99,15 @@ struct ReceiverScreen: View {
                 } else {
                     IdleView(receiver: model.receiver, showSettings: $showSettings)
                 }
+                if model.receiver.senderAsleep {
+                    // Also swallows touches, which would reach the Mac's lock
+                    // screen. With the Mac gone, a tap brings the waiting
+                    // screen back.
+                    Color.black
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture { model.receiver.forgetSleepingSender() }
+                }
             }
             // The window, not this view: a sheet, the keyboard or the
             // hidden status bar change the view's frame but not the panel.
@@ -101,8 +117,9 @@ struct ReceiverScreen: View {
             }
         }
         .ignoresSafeArea(edges: isStreaming ? .all : [])
-        .statusBarHidden(isStreaming)
-        .systemOverlaysHidden(isStreaming)
+        .statusBarHidden(isStreaming || model.receiver.senderAsleep)
+        .systemOverlaysHidden(isStreaming || model.receiver.senderAsleep)
+        .onChange(of: keepsScreenOn) { UIApplication.shared.isIdleTimerDisabled = $0 }
         .sheet(isPresented: $showSettings) {
             SettingsView(receiver: model.receiver)
         }
@@ -166,7 +183,7 @@ struct ReceiverScreen: View {
             }
         }
         .onAppear {
-            UIApplication.shared.isIdleTimerDisabled = true
+            UIApplication.shared.isIdleTimerDisabled = keepsScreenOn
             model.start()
             // Show the first-run hint unless the device has connected before
             // or the user already dismissed it.
@@ -664,6 +681,7 @@ final class ReceiverModel: ObservableObject {
         // A fold while the app was in the background: announce the screen it
         // came back on before a redialing Mac rebuilds for the old one.
         if let panelWindow { updatePanel(window: panelWindow) }
+        receiver.forgetSleepingSender()
         receiver.ensureListening()
     }
 

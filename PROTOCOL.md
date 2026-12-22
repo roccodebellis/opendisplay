@@ -426,6 +426,7 @@ section 4.
 | `updateRequired` | pv 2 | `target`, `store`, `message` | Peer must update to continue |
 | `streamConfig` | pv 3 (additive) | `codec`, `width`, `height`, `framesPerSecond` | Selected video operating point |
 | `power` | pv 3 (additive) | `action` | Ask the receiver to power off (6.6) |
+| `sleeping` | pv 3 (additive) | none | Sender locked or its display is off; go dark until video resumes |
 
 **`pong`** echoes the `t` from the receiver's `ping` unchanged and adds
 `mt`: milliseconds since the Unix epoch on the sender's clock at the moment
@@ -453,6 +454,14 @@ the sprite's width/height **normalized to the display size**, so the
 receiver can scale it without knowing the sender's HiDPI factor; `ax`, `ay`
 are the hotspot **normalized within the sprite** (0..1 of its own size).
 Sent when the sprite changes and re-sent after reconnects.
+
+**`sleeping`** (sender-to-receiver) says nobody is at the sender: its screen
+is locked or its display is asleep. The connection stays up and pings go
+on. A receiver SHOULD blank its picture, stop forwarding input and let its
+own screen turn off; **the next video frame means the sender is back**, so
+a sender MUST NOT send video between `sleeping` and its return. Sent again
+after every `hello` while the state lasts. The official sender sends one
+black frame just before it, for receivers that ignore the message.
 
 ### 6.3 Cursor side channel (UDP)
 
@@ -778,12 +787,15 @@ inside its peer's window.
 Reconnection policy is the dialing sender's business, not the protocol's.
 For the record, the official sender: redials ~1 s after a failure, gives
 each dial attempt 5 s (a dial to a withdrawn Bonjour name hangs forever
-otherwise), and gives a previously connected device a **10 s grace**
-before declaring the session over. It ends sooner when the evidence is
-unambiguous: after `closing`, after a few actively refused dials in a row
-(reachable device, nothing listening), or when the receiver's Bonjour
-service withdraws while the connection is down. `sleeping` also ends the
-session, but the sender keeps waiting for the device to come back.
+otherwise), and gives a previously connected device a grace before
+declaring the session over: 10 s over USB (20 s in Android accessory
+mode), 30 s over the network, cut to 10 s when the receiver's Bonjour
+service withdraws while the connection is down. Time in which the sender
+is locked or asleep does not count. It ends sooner when the evidence is
+unambiguous: after `closing`, or after a few actively refused dials in a
+row (reachable device, nothing listening). `sleeping` also ends the
+session, but the sender keeps waiting for the device to come back; while
+the sender itself is locked, it keeps the display until it is unlocked.
 
 ## 9. Session lifecycle
 
@@ -859,6 +871,7 @@ Mechanics at a glance (the policy behind them lives in COMPATIBILITY.md):
 | 3 (additive) | `hello.videoCaps`, `displayMaxFrameRate`, and `streamConfig` (6.5); legacy peers remain implicit H.264 |
 | 3 (additive) | `hello.power` and `power` (6.6); direct cable only |
 | 3 (additive) | `hello.panel` (6.7); `pixelsWide/High/scale` deprecated, removed at the next bump |
+| 3 (additive) | `sleeping` from the sender (6.2) |
 | 4 (reserved) | Typed frame header replacing the section 4 demux heuristic (two-phase migration) |
 
 ---
@@ -918,3 +931,4 @@ This file is versioned by git; the authoritative change log is
 | 2026-08-26 | Additive: `hello.cursorPort` and the UDP cursor side channel (section 6.3) |
 | 2026-09-30 | Additive: `hello.power` and `power`, direct cable only (section 6.6) |
 | 2026-10-01 | Additive: `hello.panel`, the sender decides the desktop (section 6.7); limits are in the current orientation (6.5); `pixelsWide/High/scale` deprecated |
+| 2026-12-22 | Additive: `sleeping` from the sender (section 6.2); reconnect grace per transport (section 8.2) |

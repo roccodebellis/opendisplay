@@ -158,12 +158,29 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     // (the user may start the Mac side first); once connected, a device that
     // stays gone past the grace ends the session via onDisconnected.
     private var everConnected = false
-    private var disconnectedSince: Date?
+    private var disconnectGrace = DisconnectGrace()
+    // The receiver's Bonjour service disappeared while the link was down.
+    private var serviceWithdrawn = false
     // A redial over accessory mode resets the device, waits for it twice and
     // relaunches the app: 5-7 s on a Pixel, so it gets more room.
     private var disconnectGraceSeconds: TimeInterval {
-        if case .accessory = transport { 20 } else { 10 }
+        let link: DisconnectGrace.Link = switch transport {
+        case .usb: .usb
+        case .accessory: .accessory
+        case .tcp: .network
+        }
+        return DisconnectGrace.limit(for: link, serviceWithdrawn: serviceWithdrawn)
     }
+    private var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    // Nobody is at this Mac: the screen is locked or the display sleeps. The
+    // receiver is told to go dark and gets no video until the user is back.
+    // On `queue`, see `refreshConsoleState`.
+    private var consoleAway = false
+    // `sleeping` went out on this connection. A video frame after it would
+    // light the receiver up again, so none may follow. On `queue`.
+    private var sleepAnnounced = false
+    private var consoleObservers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
 
     private var lastHello: PhoneInfo?
     private var helloContinuation: CheckedContinuation<PhoneInfo, Error>?
@@ -175,8 +192,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     // Session created after the receiver went to sleep: it refuses
     // connections until its screen is back, so dial failures mean "asleep",
-    // not "app closed" — surface that instead of the usual hints. Cleared by
-    // the first successful connection.
+    // not "app closed" — surface that instead of the usual hints. Also set
+    // when a live receiver locks while this Mac is locked: that session is
+    // kept, see `handleControl`. Cleared by the next successful connection.
     private var awaitingWake: Bool
 
     // A capture that keeps dying is not coming back on its own (capture
@@ -383,6 +401,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             monitorsStarted = true
             schedulePing()
             scheduleWatchdog()
+            observeConsole()
         }
 
         // Screen Recording permission: poll until granted. No auto-prompt at
@@ -403,7 +422,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             // Mirror also waits for hello so receiver capabilities are applied
             // before the first encoder is created. Legacy receivers omit the
             // new fields and retain the existing H.264 behavior.
-            let info = try await waitForHello()
+            var info = try await waitForHello()
+            try await waitForConsole()
+            info = lastHello ?? info
             let content = try await SCShareableContent.current
             guard let display = content.displays.first else {
                 throw NSError(domain: "MacSender", code: 1,
@@ -429,8 +450,18 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                     : "Waiting for the device to connect…"
                 Task { await self.status(text) }
             }
-            let info = try await waitForHello()
-            try await setupExtend(info)
+            var info = try await waitForHello()
+            while true {
+                try await waitForConsole()
+                info = lastHello ?? info   // the device may have rotated meanwhile
+                do {
+                    try await setupExtend(info)
+                    break
+                } catch where !(error is CancellationError) && !stopped && !consoleCanCapture {
+                    Log.info("display setup interrupted by the lock screen (\(error)) — retrying on unlock")
+                    virtualDisplay = nil
+                }
+            }
             // A hello during setup (a rotation inside the identity retry or
             // promotion window) found no stream to reconfigure; apply it now.
             // Same for a canvas rebuild requested before any stream existed
@@ -792,6 +823,12 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                     throw error
                 }
                 virtualDisplay = nil   // release the dead display and its serial
+                // No display surfaces while the screen is locked, so that
+                // failure proves nothing about this identity. Condemning it
+                // here moved the device to a new identity for good, which
+                // macOS treats as a monitor it has never seen. The callers
+                // try again on unlock.
+                guard consoleCanCapture else { throw error }
                 // No shareable displays at all is a permission-side failure —
                 // a different identity cannot help there.
                 if (error as NSError).domain == "MacSender", (error as NSError).code == 4 { throw error }
@@ -914,7 +951,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         guard !reconfiguring, !stopped else { return }
         reconfiguring = true
         defer { reconfiguring = false }
-        var target = info
+        // Keep the old stream until the new one can be built: with the screen
+        // locked every step below fails.
+        do { try await waitForConsole() } catch { return }
+        var target = lastHello ?? info
         while !stopped {
             let facts = target.facts
             Log.info("reconfiguring stream for a \(facts.pixelsWide)x\(facts.pixelsHigh) panel")
@@ -956,6 +996,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 if error is CancellationError { return }
                 Log.info("reconfigure failed: \(error)")
                 await status("Stream reconfiguration failed: \(error.localizedDescription)")
+                // The old stream is gone already: without another attempt the
+                // receiver would sit on its last frame for good.
+                if mode == .extend, stream == nil { scheduleCaptureRecovery() }
                 return
             }
             guard let pending = lastHello,
@@ -1397,6 +1440,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stop() {
         stopped = true
+        consoleObservers.forEach { $0.center.removeObserver($0.token) }
+        consoleObservers = []
         invalidateCapturePipeline(discardingLastFrame: true)
         stopCursorPositionEcho()
         cursorImageTimer?.cancel()
@@ -1448,7 +1493,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             // Fresh grace window: if the new link can't come up either, the
             // session ends like any other disconnect instead of dialing
             // a dead transport forever.
-            self.disconnectedSince = Date()
+            self.disconnectGrace.start(at: self.uptime)
+            self.serviceWithdrawn = false
             self.connectionReady = false
             self.currentPathDirectLink = false   // the new transport re-classifies
             self.dialGeneration += 1   // a dial still in flight must not adopt
@@ -1473,6 +1519,13 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private func reportGone(_ reason: String) {
         guard !goneReported, !stopped else { return }
         goneReported = true
+        // The device locked while this Mac was locked and has not come back:
+        // now treat it like any other locked device, and wait for it to wake.
+        if awaitingWake {
+            Log.info("receiver is still asleep — ending session, reconnect armed for wake")
+            Task { @MainActor in self.onPeerSleeping?() }
+            return
+        }
         Log.info(reason)
         Task { @MainActor in self.onDisconnected?() }
     }
@@ -1516,7 +1569,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// that has streamed before, enough refusals in a row prove the receiver
     /// app is gone — end now instead of waiting out the grace.
     private func dialRefused() {
-        guard everConnected, !stopped else { return }
+        // A locked receiver refuses too; it did not quit.
+        guard everConnected, !stopped, !awaitingWake else { return }
         consecutiveRefusals += 1
         if consecutiveRefusals >= refusalsBeforeGivingUp {
             reportGone("dial refused \(consecutiveRefusals)x — receiver app is gone, ending session")
@@ -1527,13 +1581,16 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// deregisters a dead app's service within ~1s, while a suspended app
     /// keeps it). Only meaningful once the connection is already down —
     /// a live connection outranks a flapping mDNS cache. Together they
-    /// prove a WiFi receiver quit, where dials just stall instead of
-    /// being refused.
+    /// suggest a WiFi receiver quit, where dials just stall instead of
+    /// being refused. Not proof: this Mac losing its own WiFi for a moment,
+    /// or waking up, empties the browse results the same way. So it shortens
+    /// the grace instead of removing the display on the spot.
     func peerServiceWithdrawn() {
         queue.async { [weak self] in
-            guard let self, !self.stopped, self.everConnected,
-                  !self.connectionReady else { return }
-            self.reportGone("service withdrawn and connection down — receiver app is gone, ending session")
+            guard let self, !self.stopped, self.everConnected, !self.connectionReady,
+                  !self.consoleAway, !self.serviceWithdrawn else { return }
+            Log.info("service withdrawn and connection down — shortening the reconnect grace")
+            self.serviceWithdrawn = true
         }
     }
 
@@ -1583,6 +1640,11 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         captureRecoveryWork = nil
         guard !stopped, !captureRecoveryInFlight, stream == nil, !releasedForRenumbering,
               let hello = lastHello else { return }
+        // A reconfigure is about to start a capture itself; look again later.
+        guard !reconfiguring else {
+            scheduleCaptureRecovery()
+            return
+        }
         guard consoleCanCapture else {
             if !waitingForConsole {
                 waitingForConsole = true
@@ -1651,6 +1713,110 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         consoleIsInteractive && CGDisplayIsAsleep(CGMainDisplayID()) == 0
     }
 
+    /// Hold display and capture setup until the user is back: with the
+    /// screen locked it can only fail.
+    private func waitForConsole() async throws {
+        guard !consoleCanCapture else { return }
+        Log.info("screen is locked or asleep — display setup waits for the user")
+        await status("Waiting for this Mac to be unlocked…")
+        while !consoleCanCapture {
+            try await Task.sleep(for: .seconds(1))
+            if stopped { throw CancellationError() }
+        }
+    }
+
+    // MARK: - Lock state (Mac -> receiver)
+
+    /// The notifications make the receiver go dark at once; the 2 s ping tick
+    /// repeats the check, so a missed one only costs that long.
+    private func observeConsole() {
+        let refresh: (Notification) -> Void = { [weak self] _ in
+            guard let self else { return }
+            self.queue.async { self.refreshConsoleState() }
+            // The session dictionary can trail the notification.
+            self.queue.asyncAfter(deadline: .now() + 0.5) { self.refreshConsoleState() }
+        }
+        let distributed = DistributedNotificationCenter.default()
+        let workspace = NSWorkspace.shared.notificationCenter
+        let sources: [(NotificationCenter, Notification.Name)] = [
+            (distributed, Notification.Name("com.apple.screenIsLocked")),
+            (distributed, Notification.Name("com.apple.screenIsUnlocked")),
+            (workspace, NSWorkspace.screensDidSleepNotification),
+            (workspace, NSWorkspace.screensDidWakeNotification),
+            (workspace, NSWorkspace.sessionDidResignActiveNotification),
+            (workspace, NSWorkspace.sessionDidBecomeActiveNotification),
+        ]
+        consoleObservers = sources.map { center, name in
+            (center, center.addObserver(forName: name, object: nil, queue: nil, using: refresh))
+        }
+    }
+
+    /// On `queue`: notice a lock, display sleep or return, and tell the
+    /// receiver (PROTOCOL.md 6.2 `sleeping`).
+    private func refreshConsoleState() {
+        guard !stopped else { return }
+        let away = !consoleCanCapture
+        guard away != consoleAway else { return }
+        consoleAway = away
+        if away {
+            Log.info("screen locked or asleep — telling the receiver to go dark")
+            cancelDropReplayTimer()
+            #if DEBUG
+            cancelSettleRefinement()
+            #endif
+            sendBlackFrame()
+            // After the black frame, which is still in the encoder now.
+            queue.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.announceSleep() }
+        } else {
+            Log.info("user is back — video resumes")
+            sleepAnnounced = false
+            needsKeyframe = true
+            // A static desktop delivers no new frame to resume with.
+            replayLastFrameAfterDrop()
+        }
+    }
+
+    /// On `queue`: tell the receiver nobody is at this Mac.
+    private func announceSleep() {
+        guard !stopped, consoleAway, connectionReady else { return }
+        sleepAnnounced = true
+        sendJSONFrame("{\"type\":\"\(WireMessage.sleeping)\"}")
+    }
+
+    /// On `queue`: replace the desktop on the receiver with black. Receivers
+    /// that know `sleeping` go dark by themselves; the others would keep
+    /// showing the last frame of a locked Mac.
+    private func sendBlackFrame() {
+        guard connectionReady, let last = lastPixelBuffer,
+              let black = Self.blackPixelBuffer(like: last) else { return }
+        encode(black, pts: CMClockGetTime(CMClockGetHostTimeClock()),
+               generation: captureGenerationNow, blanking: true)
+    }
+
+    private static func blackPixelBuffer(like source: CVPixelBuffer) -> CVPixelBuffer? {
+        var created: CVPixelBuffer?
+        let attributes = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary
+        guard CVPixelBufferCreate(nil, CVPixelBufferGetWidth(source), CVPixelBufferGetHeight(source),
+                                  CVPixelBufferGetPixelFormatType(source), attributes,
+                                  &created) == kCVReturnSuccess,
+              let buffer = created,
+              CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        guard CVPixelBufferIsPlanar(buffer) else {
+            guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+            memset(base, 0, CVPixelBufferGetBytesPerRow(buffer) * CVPixelBufferGetHeight(buffer))
+            return buffer
+        }
+        // Video-range YCbCr black: luma 16, chroma 128.
+        for plane in 0..<CVPixelBufferGetPlaneCount(buffer) {
+            guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, plane) else { return nil }
+            memset(base, plane == 0 ? 16 : 128,
+                   CVPixelBufferGetBytesPerRowOfPlane(buffer, plane)
+                       * CVPixelBufferGetHeightOfPlane(buffer, plane))
+        }
+        return buffer
+    }
+
     /// On `queue`: after a recovery round, re-arm the loop while capture is
     /// still down — up to the cap, then declare the session gone. A capture
     /// dead this many rounds is not coming back by itself, and ending the
@@ -1715,7 +1881,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         everConnected = true
         awaitingWake = false
         consecutiveRefusals = 0
-        disconnectedSince = nil
+        disconnectGrace.clear()
+        serviceWithdrawn = false
+        sleepAnnounced = false   // repeated once this peer said hello
         needsKeyframe = true   // new peer needs SPS/PPS + IDR
         resetFrameRateLimiterForReconnect()
         // Announce an already-running stream before enabling frame sends on
@@ -2152,16 +2320,23 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    private func graceExpired() -> Bool {
+        // Asked fresh: the first tick after a wake can run before the
+        // notification or the ping tick updated `consoleAway`.
+        disconnectGrace.expired(at: uptime, limit: disconnectGraceSeconds,
+                                away: consoleAway || !consoleCanCapture)
+    }
+
     private func scheduleReconnect() {
         guard !stopped else { return }
         if everConnected {
-            if let since = disconnectedSince {
-                if Date().timeIntervalSince(since) > disconnectGraceSeconds {
+            if disconnectGrace.isRunning {
+                if graceExpired() {
                     reportGone("device gone for >\(Int(disconnectGraceSeconds))s — ending session")
                     return
                 }
             } else {
-                disconnectedSince = Date()
+                disconnectGrace.start(at: uptime)
                 Task { await status("Connection lost — retrying for \(Int(disconnectGraceSeconds))s…") }
             }
         }
@@ -2195,6 +2370,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private func schedulePing() {
         queue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             guard let self, !self.stopped else { return }
+            self.refreshConsoleState()
             if self.connectionReady {
                 // Liveness + send-side health for the phone's overlay.
                 let elapsed = Date().timeIntervalSince(self.capWindowStart)
@@ -2236,14 +2412,12 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             // changes state — a dial stuck in .preparing (withdrawn Bonjour
             // service) would keep a dead session's display up forever.
             // Enforce it from here too, where the clock always ticks.
-            if !self.connectionReady, self.everConnected,
-               let since = self.disconnectedSince,
-               Date().timeIntervalSince(since) > self.disconnectGraceSeconds {
+            if !self.connectionReady, self.everConnected, self.graceExpired() {
                 self.reportGone("device gone for >\(Int(self.disconnectGraceSeconds))s — ending session")
             }
             // A reconnect on a static screen produces no capture frames, so
             // the receiver would stay black — replay the last frame as IDR.
-            if self.connectionReady, self.needsKeyframe,
+            if self.connectionReady, self.needsKeyframe, !self.consoleAway,
                Date().timeIntervalSince(self.lastCaptureAt) > 1,
                 let pixelBuffer = self.lastPixelBuffer {
                 Log.info("static screen after reconnect to \(self.endpointName) — replaying last frame as keyframe")
@@ -2588,6 +2762,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 if let selected = activeStreamConfigurationSnapshot, peerAcceptsActiveCodec {
                     sendStreamConfiguration(selected)
                 }
+                if consoleAway { announceSleep() }
                 if info.protocolVersion < WireProtocol.minSupportedPeer {
                     Log.info("receiver protocol \(info.protocolVersion) below supported \(WireProtocol.minSupportedPeer) — requesting update")
                     sendUpdateRequired(kind: info.kind)
@@ -2646,6 +2821,16 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             Log.info("phone requested keyframe")
             needsKeyframe = true
         case WireMessage.sleeping:
+            // Both ends are locked: keep the display, so no window moves
+            // while nobody is looking. The device refuses dials until it is
+            // unlocked; if it is still dark a grace period after this Mac is
+            // back, `reportGone` hands it over like below. A Mac receiver on
+            // the direct cable ends with its link anyway, see `linkDied`.
+            if consoleAway, everConnected, !currentPathDirectLink {
+                Log.info("receiver went to sleep while this Mac is locked — keeping the display")
+                awaitingWake = true
+                return
+            }
             // The device locked and is about to close on us. Hand the
             // session to the controller right away: it tears the virtual
             // display down (returning the cursor to a visible screen) and
@@ -2819,8 +3004,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         scheduleSettleRefinement()
         #endif
 
-        // No receiver, or a pipeline stage is backed up: skip this frame.
-        guard connectionReady else { return }
+        // No receiver, nobody at this Mac, or a pipeline stage is backed up:
+        // skip this frame.
+        guard connectionReady, !consoleAway else { return }
         if shouldDropFrame(reason: "pending_encode") { return }  // encoder busy
         if shouldDropFrame(reason: "pending_sends") { return }   // TCP send queue full
 
@@ -2947,7 +3133,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// Re-encode the most recent pixel buffer once backpressure clears.
     private func replayLastFrameAfterDrop() {
-        guard !stopped, connectionReady, let pixelBuffer = lastPixelBuffer else { return }
+        guard !stopped, connectionReady, !consoleAway, let pixelBuffer = lastPixelBuffer else { return }
         if isPipelineBackedUp() {
             scheduleDropReplayTimer()
             return
@@ -2987,9 +3173,12 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         return true
     }
 
-    private func encode(_ pixelBuffer: CVPixelBuffer, pts: CMTime, generation: UInt64) {
+    /// `blanking` marks the one frame that may go out while the user is away.
+    private func encode(_ pixelBuffer: CVPixelBuffer, pts: CMTime, generation: UInt64,
+                        blanking: Bool = false) {
         guard generation == captureGenerationNow, let encoder else { return }
-        guard shouldSubmitFrame(at: CMTimeGetSeconds(pts)) else {
+        guard blanking || !consoleAway else { return }
+        guard blanking || shouldSubmitFrame(at: CMTimeGetSeconds(pts)) else {
             // Preserve the latest changed frame if capture goes idle before the
             // next admission slot; the existing replay path sends it later.
             scheduleDropReplayTimer()
@@ -3299,7 +3488,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func sendFramedOnQueue(_ payload: Data) {
-        guard let connection, connectionReady else { return }
+        guard let connection, connectionReady, !sleepAnnounced else { return }
         guard peerAcceptsActiveCodec else {
             needsKeyframe = true   // the frame after the confirming hello must be an IDR
             return
